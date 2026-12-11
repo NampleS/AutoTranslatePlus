@@ -16,16 +16,21 @@
 <body>
 <div id="app-mount" style="display:flex;gap:20px;width:100%">
   <nav>
+    <div data-list-item-id="guildsnav___g9"><span>他のサーバー</span></div>
     <h2 class="name__abc">日本サーバー</h2>
     <a data-list-item-id="channels___c1"><div class="name__x1">雑談-チャット</div></a>
-    <a data-list-item-id="channels___c2"><div class="name__x1">お知らせ</div></a>
+    <a data-list-item-id="channels___c2"><div class="name__x1">お知らせ</div><div class="voiceUser__v"><span class="usernameFont__f">やまだ</span></div></a>
     <a data-list-item-id="channels___c9"><div class="name__x1">雑談-チャット</div></a>
   </nav>
   <main>
     <section><h1 class="title__h1">雑談-チャット</h1><div class="topic__tp">ゲームの話をする場所です</div></section>
+    <div class="userProfile__p"><div class="bio__b">ゲームが好きです</div><div class="roleName__r">管理人</div><div class="uiLabel__l">온라인 — 2</div><time>昨日</time></div>
+    <div class="tooltip__t">他の鯖の名前</div>
     <aside class="members__m"><div class="memberInner__i"><span class="name__mn">やまだ</span></div><div class="memberInner__i"><span class="name__mn">Tom</span></div></aside>
     <ol>
       <li id="chat-messages-c1-201">
+        <div class="repliedMessage__r"><span class="username__ru">@やまだ</span><div class="repliedTextContent__x">返信の元の文</div></div>
+        <div class="botButton__b"><span class="label__lb">参加する</span></div>
         <h3><span id="message-username-201"><span class="username__u">やまだ</span></span></h3>
         <div id="message-content-201">本文はReactが担当(ここは触らない)</div>
         <div id="message-accessories-201">
@@ -120,8 +125,13 @@
       title1: txt("h1"),
       topic: txt(".topic__tp"),
       msgUser: txt(".username__u"),
+      replyUser: txt(".username__ru"),
+      voiceUser: txt(".voiceUser__v"),
       memberJa: txt(".members__m .memberInner__i:nth-child(1)"),
       memberEn: txt(".members__m .memberInner__i:nth-child(2)"),
+      bio: txt(".bio__b"), role: txt(".roleName__r"), uiKo: txt(".uiLabel__l"), time: txt(".userProfile__p time"),
+      tooltip: txt(".tooltip__t"), guildNav: txt('[data-list-item-id="guildsnav___g9"]'),
+      replyText: txt(".repliedTextContent__x"), botBtn: txt(".botButton__b"),
       netCalls: window.netCalls,
     };
     // 마우스 올리기 → 원문, 벗어나기 → 번역

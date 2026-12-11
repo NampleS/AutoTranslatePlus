@@ -2,7 +2,7 @@
  * @name AutoTranslatePlus
  * @author NampleS (based on AutoTranslate by Snues)
  * @description 채팅 자동 번역 개선판. 번역할 서버·채널을 골라 추가(우클릭 메뉴), 번역 엔진 선택(Google·Gemini·Claude·OpenAI 호환), LLM 맥락 의역, 첨부 파일명·임베드·서버/채널 이름까지 번역. 마우스를 올리면 원문.
- * @version 1.2.0
+ * @version 1.2.1
  * @source https://github.com/NampleS/AutoTranslatePlus
  * @website https://github.com/NampleS/AutoTranslatePlus
  */
@@ -205,10 +205,10 @@ function hash(s) {
 // 스노우플레이크(문자열 ID) 비교
 const idLess = (a, b) => a.length < b.length || (a.length === b.length && a < b);
 
-const unwanted = (msg, myId, bots) =>
+const unwanted = (msg, myId, s) =>
   !TYPES.has(msg.type ?? 0) ||
-  msg.author?.id === myId ||
-  (msg.author?.bot && !bots) ||
+  (msg.author?.id === myId && !s.mine) ||
+  (msg.author?.bot && !s.bots) ||
   !!(msg.webhookId && !msg.applicationId);
 
 const FILE_EXT_RE = /^(.*?)(\.[A-Za-z0-9]{1,8})$/;
@@ -239,9 +239,25 @@ const FILE_SEL =
 const USER_SEL = '[id^="message-username-"],[class*="username"]';
 // 채널 설명(윗줄)과 설명을 펼친 창
 const TOPIC_SEL = '[class*="topic"],[class*="Topic"],[role="dialog"]';
+// '그 밖의 글자 전부'에서 빼는 곳: 시간·반응 수·답장 미리보기 글자(원래 메시지 번역을 같이 씀)·
+// 왼쪽 서버 목록과 말풍선(다른 서버 이름)·사용자 설정 화면·화면 읽기 전용 글자
+const GENERIC_SKIP_SEL = [
+  "time",
+  '[class*="timestamp"]',
+  '[class*="reactionCount"]',
+  '[class*="repliedTextContent"]',
+  '[class*="repliedTextPlaceholder"]',
+  '[data-list-item-id^="guildsnav___"]',
+  'nav[class*="guilds"]',
+  '[class*="tooltip"]',
+  '[class*="standardSidebarView"]',
+  '[class*="hiddenVisually"]',
+  '[class*="keyboardShortcut"]',
+  ".bd-addon-list,.bd-settings,.bd-modal",
+].join(",");
 // 건드리면 안 되는 곳: 본문(React가 따로 번역), 입력창, 코드, 이 플러그인 설정창
 const EXCLUDE_SEL =
-  '.at-outer,.at-panel,[id^="message-content-"],[contenteditable="true"],textarea,input,code,pre,[class*="markup"][role="textbox"]';
+  '.at-outer,.at-reply,.at-panel,[id^="message-content-"],[contenteditable="true"],textarea,input,code,pre,[class*="markup"][role="textbox"]';
 
 const CLAUDE_MODELS = [
   { value: "claude-opus-5-5", label: "Claude Opus 5.5 (기본 · 가장 자연스러움)" },
@@ -287,6 +303,7 @@ const DEFAULTS = {
   targetLang: null,
   dms: false,
   bots: false,
+  mine: true,
   targets: [], // { id, type: "guild" | "channel", guildId, on }
   engine: "google",
   gemini: { key: "", model: "gemini-3.5-flash-lite" },
@@ -304,6 +321,7 @@ const DEFAULTS = {
   translateNames: true,
   translateUsers: true,
   translateReplies: true,
+  translateAll: true,
   seen: false,
   migrated: false,
 };
@@ -364,6 +382,31 @@ function Translated({ msg, original, extras, plugin }) {
   const ready = t && t.raw === (msg.content || "");
   const content = ready ? plugin.render(t, extras) : [original, ...extras];
   return h("span", { ref, style: { display: "contents" } }, content);
+}
+
+// 답장 위에 뜨는 원문 미리보기: 원래 메시지와 같은 번역을 함께 쓴다 (같은 글을 두 번 번역하지 않음)
+function ReplyText({ msg, original, plugin }) {
+  const id = msg.id;
+  const subscribe = React.useCallback((cb) => plugin.sub(id, cb), [id]);
+  React.useSyncExternalStore(subscribe, () => plugin.subs.get(id)?.v ?? 0);
+  const [hover, setHover] = React.useState(false);
+  const raw = msg.content || "";
+  let t = plugin.cache.get(id);
+  if (!(t && t.raw === raw)) t = plugin.fromSaved(msg) || t;
+  const ready = !!(t && t.raw === raw);
+  React.useEffect(() => {
+    if (!ready && plugin.considerReply(msg)) plugin.notify(id);
+  }, [id, raw, ready]);
+  if (!ready) return h(React.Fragment, null, original);
+  return h(
+    "span",
+    {
+      className: "at-reply",
+      onMouseEnter: () => setHover(true),
+      onMouseLeave: () => setHover(false),
+    },
+    hover ? original : plugin.parse(t).text,
+  );
 }
 
 const CSS = `
@@ -683,7 +726,8 @@ class TStore {
 
 module.exports = class AutoTranslatePlus {
   constructor(meta) {
-    this.version = "1.2.0";
+    this.version = "1.2.1";
+    this.diag = {};
     this.api = new BdApi(meta.name);
     this.cache = new Map(); // 메시지 ID → 번역 (본문 표시용)
     this.tcache = new Map(); // 글자 → 번역 (같은 글자는 한 번만 번역)
@@ -817,6 +861,7 @@ module.exports = class AutoTranslatePlus {
   }
 
   stop() {
+    clearInterval(this.diagTimer);
     this.updateGen = (this.updateGen || 0) + 1;
     clearTimeout(this.updateCheckTimer);
     this.active = false;
@@ -915,9 +960,85 @@ module.exports = class AutoTranslatePlus {
 
   /* ---------------- 본문 메시지 ---------------- */
 
+  // 답장 위 미리보기: 디스코드는 본문(MessageContent)과 다른 '답장 상자' 부품에 글자(content)를 넘겨 그린다.
+  // 그 부품에 들어가는 content를 번역문으로 바꿔 끼운다. 번역은 원래 메시지와 같은 것을 쓴다.
+  patchReplies() {
+    const src = (x) => {
+      try {
+        if (typeof x === "function") return x.toString();
+        if (typeof x?.type === "function") return x.type.toString();
+        if (typeof x?.render === "function") return x.render.toString();
+      } catch {}
+      return "";
+    };
+    const isReplyBox = (x) => {
+      const s = src(x);
+      return (
+        s.includes("isReplySpineClickable") &&
+        s.includes("repliedAuthor") &&
+        s.includes("referencedMessage") &&
+        s.includes("content")
+      );
+    };
+    let found = null;
+    try {
+      found = BdApi.Webpack.getWithKey(isReplyBox, { searchExports: true });
+    } catch (e) {
+      this.diag.replyError = String(e?.message || e);
+    }
+    const [mod, key] = found || [];
+    const comp = mod?.[key];
+    if (!comp) {
+      this.diag.replyBox = "못 찾음";
+      this.api.Logger.warn("답장 상자 부품을 못 찾았어요 — 답장 미리보기는 번역 안 함");
+      return;
+    }
+    const kind = typeof comp === "function" ? "함수" : typeof comp.type === "function" ? "memo" : "forwardRef";
+    const [obj, method] = kind === "함수" ? [mod, key] : kind === "memo" ? [comp, "type"] : [comp, "render"];
+    this.diag.replyBox = `찾음 (${kind}, 키 ${key})`;
+    this.diag.replyCalls = 0;
+    this.diag.replyWrapped = 0;
+    this.api.Patcher.before(obj, method, (_, args) => {
+      this.diag.replyCalls++;
+      const props = args[0];
+      if (!this.settings.translateReplies || !props || props.content == null) return;
+      const m = props.referencedMessage?.message;
+      if (!m?.id || !m.content || unwanted(m, this.myId, this.settings)) return;
+      if (!this.allowed(this.ChannelStore.getChannel(m.channel_id))) return;
+      this.diag.replyWrapped++;
+      const orig = props.content;
+      args[0] = {
+        ...props,
+        content: h(
+          BdApi.Components.ErrorBoundary,
+          { name: PLUGIN, fallback: orig },
+          h(ReplyText, { msg: m, original: orig, plugin: this }),
+        ),
+      };
+    });
+  }
+
+  writeDiag() {
+    try {
+      const fs = require("fs");
+      const path = require("path");
+      const lines = [
+        `AutoTranslatePlus v${this.version} 진단 ${new Date().toLocaleString("ko-KR")}`,
+        `답장 상자 부품: ${this.diag.replyBox || "-"}${this.diag.replyError ? " / 오류 " + this.diag.replyError : ""}`,
+        `답장 상자 그린 횟수: ${this.diag.replyCalls ?? "-"} / 번역 끼운 횟수: ${this.diag.replyWrapped ?? "-"}`,
+        `답장 번역 요청: ${this.diag.replyRequests || 0} / 이미 있던 번역 재사용: ${this.diag.replyReused || 0}`,
+      ];
+      fs.writeFileSync(path.join(BdApi.Plugins.folder, "AutoTranslatePlus.diag.txt"), lines.join("\n") + "\n", "utf8");
+    } catch {}
+  }
+
   patch() {
     const { MessageContent, Parser } = this.modules;
     this.parser = Parser;
+    this.patchReplies();
+    clearInterval(this.diagTimer);
+    this.diagTimer = setInterval(() => this.writeDiag(), 15000);
+    setTimeout(() => this.writeDiag(), 5000);
 
     this.api.Patcher.after(MessageContent, "type", (_, [props], ret) => {
       const msg = props?.message;
@@ -930,13 +1051,16 @@ module.exports = class AutoTranslatePlus {
       // 개선: 답장 미리보기도 이미 번역된 메시지면 번역문으로 보여준다
       if (props.className?.includes("repliedTextContent")) {
         if (!this.settings.translateReplies) return;
-        const t = this.cache.get(msg.id);
-        if (t && t.raw === (msg.content || ""))
-          kids[i] = this.parse(t).text;
+        const orig = kids[i];
+        kids[i] = h(
+          BdApi.Components.ErrorBoundary,
+          { key: "at-reply", name: PLUGIN, fallback: orig },
+          h(ReplyText, { msg, original: orig, plugin: this }),
+        );
         return;
       }
 
-      if (unwanted(msg, this.myId, this.settings.bots)) return;
+      if (unwanted(msg, this.myId, this.settings)) return;
       const orig = kids[i];
       const extras = kids.filter((_, j) => j !== i);
       ret.props.children = [
@@ -955,8 +1079,18 @@ module.exports = class AutoTranslatePlus {
     });
   }
 
-  consider(msg) {
-    if (!this.visible?.has(msg.id)) return;
+  // 답장 미리보기에서 원래 메시지를 번역할 때. 원래 메시지 번역과 같은 기억·요청을 쓴다
+  considerReply(msg) {
+    if (!this.active || !msg?.id || unwanted(msg, this.myId, this.settings)) return false;
+    const before = this.pending.has(msg.id) || !!this.cache.get(msg.id);
+    const r = !!this.consider(msg, true);
+    if (!before && this.pending.has(msg.id)) this.diag.replyRequests = (this.diag.replyRequests || 0) + 1;
+    else this.diag.replyReused = (this.diag.replyReused || 0) + 1;
+    return r;
+  }
+
+  consider(msg, force) {
+    if (!force && !this.visible?.has(msg.id)) return;
     const id = msg.id;
     const raw = msg.content || "";
     const channel_id = msg.channel_id;
@@ -1541,7 +1675,7 @@ module.exports = class AutoTranslatePlus {
       "- Keep emoji, kaomoji, markdown (**, __, ~~, ||, >, lists) and line breaks.",
       "- Tokens like [ZZZATMK3] are placeholders for links, mentions or custom emoji: copy them unchanged in a sensible position.",
       "- Keep usernames, proper nouns, game and product names as they are unless they have a well-known form in the target language.",
-      '- type "name" is a server or channel name: translate it short and natural. type "file" is a file name without its extension: translate the words only. type "embed" is link-preview, attachment, channel-topic or bot text. type "user" is a person\'s display name: write it the way it would be read in the target language (e.g. a Japanese name in Korean letters), translate only nickname words that clearly mean something, and keep Latin-letter handles unchanged.',
+      '- type "name" is a server or channel name: translate it short and natural. type "file" is a file name without its extension: translate the words only. type "embed" is other text shown on screen: link-preview, attachment, channel topic, bot text, profile bio, custom status, role name, event or forum post title; keep short labels short and keep line breaks. type "user" is a person\'s display name: write it the way it would be read in the target language (e.g. a Japanese name in Korean letters), translate only nickname words that clearly mean something, and keep Latin-letter handles unchanged.',
       `- If an item is already in ${lang}, or has nothing to translate, return it unchanged and set src to "${code}".`,
       '- src is the ISO 639-1 code of the item\'s original language (use "zh-CN" or "zh-TW" for Chinese).',
       "- The conversation context is only for understanding. Never translate it and never mention it.",
@@ -2309,7 +2443,7 @@ module.exports = class AutoTranslatePlus {
     const s = this.settings;
     return (
       this.active &&
-      (((s.translateParts || s.translateUsers) && (s.targets.length || s.dms)) ||
+      (((s.translateParts || s.translateUsers || s.translateAll) && (s.targets.length || s.dms)) ||
         (s.translateNames && this.nameIndex.size))
     );
   }
@@ -2355,7 +2489,12 @@ module.exports = class AutoTranslatePlus {
     if (!el || (!walked && el.closest(EXCLUDE_SEL))) return;
     const info = this.classify(el, v);
     if (!info) return;
-    const core = v.trim();
+    let core = v.trim();
+    let at = "";
+    if (info.kind === "user" && core.startsWith("@")) {
+      at = "@";
+      core = core.slice(1).trim();
+    }
     const stripped = core.replace(NOISE_RE, "").trim();
     if (stripped.length < 2 || junk(stripped) || this.localSkip(stripped)) return;
     const entry = { orig: v, trans: null };
@@ -2367,7 +2506,7 @@ module.exports = class AutoTranslatePlus {
       if (!res?.text || this.blocked(res.src) || shouldSkip(core, res.text)) return;
       const lead = v.match(/^\s*/)[0];
       const trail = v.match(/\s*$/)[0];
-      entry.trans = lead + res.text + trail;
+      entry.trans = lead + at + res.text + trail;
       if (t.nodeValue === v && !this.isHovered(t)) t.nodeValue = entry.trans;
     });
   }
@@ -2379,8 +2518,12 @@ module.exports = class AutoTranslatePlus {
       const part = s.translateParts && el.closest(PART_SEL);
       const user = !part && s.translateUsers && el.closest(USER_SEL);
       const hit = part || user;
-      if (!hit || !msg.contains(hit)) return null;
       const cid = msg.id.split("-")[2];
+      if (!hit || !msg.contains(hit)) {
+        // 그 밖의 메시지 속 글자(봇 단추·시스템 메시지·전달된 메시지 등)
+        if (!s.translateAll || el.closest(GENERIC_SKIP_SEL) || el.closest(USER_SEL)) return null;
+        return this.allowed(this.ChannelStore.getChannel(cid)) ? { kind: "embed", channel_id: cid } : null;
+      }
       if (!this.allowed(this.ChannelStore.getChannel(cid))) return null;
       if (user) return { kind: "user", channel_id: null };
       let kind = "embed";
@@ -2392,9 +2535,13 @@ module.exports = class AutoTranslatePlus {
     // 채널 목록의 항목은 ID로 정확히 확인
     const item = el.closest('[data-list-item-id^="channels___"]');
     if (item) {
-      if (!s.translateNames) return null;
       const c = this.ChannelStore.getChannel(item.getAttribute("data-list-item-id").slice(11));
-      return c && c.name === name && this.allowed(c) ? { kind: "name", channel_id: null } : null;
+      if (c && c.name === name)
+        return s.translateNames && this.allowed(c) ? { kind: "name", channel_id: null } : null;
+      // 음성 채널에 들어가 있는 사람 이름 등
+      if (s.translateUsers && c && this.userIndex.has(name) && (this.allowed(c) || this.targetMap.get(c.guild_id)?.on))
+        return { kind: "user", channel_id: null };
+      return null;
     }
     // 그 밖(서버 이름 머리글·채널 제목·설명·멤버 목록 등)은 지금 보고 있는 곳이 번역 대상일 때만
     const cur = this.ChannelStore.getChannel(this.SelectedChannelStore?.getChannelId());
@@ -2410,6 +2557,8 @@ module.exports = class AutoTranslatePlus {
     )
       return { kind: "embed", channel_id: cur.id };
     if (s.translateUsers && this.userIndex.has(name)) return { kind: "user", channel_id: null };
+    // 그 밖에 이 서버에서 보이는 글자 전부: 프로필 소개·상태 메시지·역할 이름·이벤트·포럼 글 제목 등
+    if (s.translateAll && !el.closest(GENERIC_SKIP_SEL)) return { kind: "embed", channel_id: null };
     return null;
   }
 
@@ -2424,7 +2573,7 @@ module.exports = class AutoTranslatePlus {
     if (!d) return;
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el) return;
-    let root = el.closest('[id^="chat-messages-"], [data-list-item-id]');
+    let root = el.closest('[id^="chat-messages-"], [data-list-item-id], [class*="bio"], [class*="Bio"], [class*="customStatus"], [class*="activity"]');
     if (!root) {
       root = null;
       for (const c of el.childNodes)
@@ -2971,6 +3120,9 @@ module.exports = class AutoTranslatePlus {
         h(BdApi.Components.SettingItem, { name: "DM·그룹 DM 번역 (기본값)", note: "끄더라도 DM을 우클릭해서 하나씩 켤 수 있어요.", inline: true },
           h(BdApi.Components.SwitchInput, { value: s.dms, onChange: (v) => set({ dms: v }, self.apply) }),
         ),
+        h(BdApi.Components.SettingItem, { name: "내 메시지도 번역", note: "내가 번역할 언어(지금 화면 언어)로 쓴 글은 원래 번역하지 않아요. 다른 언어로 쓴 내 글만 번역돼요.", inline: true },
+          h(BdApi.Components.SwitchInput, { value: s.mine, onChange: (v) => set({ mine: v }, self.apply) }),
+        ),
         h(BdApi.Components.SettingItem, { name: "봇 메시지도 번역", inline: true },
           h(BdApi.Components.SwitchInput, { value: s.bots, onChange: (v) => set({ bots: v }, self.apply) }),
         ),
@@ -2990,6 +3142,9 @@ module.exports = class AutoTranslatePlus {
         ),
         h(BdApi.Components.SettingItem, { name: "유저 이름 (메시지 위 이름 · 멤버 목록)", note: "일본어 이름이면 한국어 읽기로 보여 줘요. 마우스를 올리면 원래 이름.", inline: true },
           h(BdApi.Components.SwitchInput, { value: s.translateUsers, onChange: (v) => set({ translateUsers: v }, () => { self.resetDom(); self.rebuildUsers(); }) }),
+        ),
+        h(BdApi.Components.SettingItem, { name: "그 밖에 보이는 글자 전부", note: "프로필 소개(bio)·상태 메시지·역할 이름·이벤트·포럼 글 제목·봇 단추 등. 번역 대상 서버를 보고 있을 때만, 디스코드 메뉴 글자는 건드리지 않아요.", inline: true },
+          h(BdApi.Components.SwitchInput, { value: s.translateAll, onChange: (v) => set({ translateAll: v }, self.resetDom) }),
         ),
         h(BdApi.Components.SettingItem, { name: "답장 미리보기도 번역문으로", inline: true },
           h(BdApi.Components.SwitchInput, { value: s.translateReplies, onChange: (v) => set({ translateReplies: v }) }),
