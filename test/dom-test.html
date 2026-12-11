@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>AutoTranslatePlus 화면 글자 시험</title>
+<style>
+  body { font-family: sans-serif; background: #313338; color: #dbdee1; display: flex; gap: 20px; padding: 16px; }
+  nav { width: 220px; background: #2b2d31; padding: 8px; }
+  a { color: inherit; text-decoration: none; display: block; padding: 4px; }
+  main { flex: 1; }
+  li { list-style: none; padding: 8px; margin: 6px 0; background: #2e3035; }
+  [class*="embedWrapper"] { border-left: 4px solid #5865f2; padding: 6px; margin-top: 6px; }
+  #log { white-space: pre-wrap; font: 12px monospace; background: #1e1f22; padding: 8px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div id="app-mount" style="display:flex;gap:20px;width:100%">
+  <nav>
+    <h2 class="name__abc">日本サーバー</h2>
+    <a data-list-item-id="channels___c1"><div class="name__x1">雑談-チャット</div></a>
+    <a data-list-item-id="channels___c2"><div class="name__x1">お知らせ</div></a>
+    <a data-list-item-id="channels___c9"><div class="name__x1">雑談-チャット</div></a>
+  </nav>
+  <main>
+    <section><h1 class="title__h1">雑談-チャット</h1><div class="topic__tp">ゲームの話をする場所です</div></section>
+    <aside class="members__m"><div class="memberInner__i"><span class="name__mn">やまだ</span></div><div class="memberInner__i"><span class="name__mn">Tom</span></div></aside>
+    <ol>
+      <li id="chat-messages-c1-201">
+        <h3><span id="message-username-201"><span class="username__u">やまだ</span></span></h3>
+        <div id="message-content-201">本文はReactが担当(ここは触らない)</div>
+        <div id="message-accessories-201">
+          <div class="audioMetadata__a"><div class="metadataName__m">最終_ミックス.mp3</div><div class="metadataSize__s">3.2 MB</div></div>
+          <div class="embedWrapper__w">
+            <div class="embedAuthorName__n">公式アカウント</div>
+            <a class="embedTitle__t">新しいイベントのお知らせ</a>
+            <div class="embedDescription__d">明日から限定イベントが始まります！<a href="#">https://example.com/event</a></div>
+            <div class="embedFooterText__f">ゲームニュース</div>
+          </div>
+        </div>
+      </li>
+      <li id="chat-messages-c9-301">
+        <div id="message-accessories-301"><a class="fileNameLink__l">他のサーバー.txt</a></div>
+      </li>
+      <li id="chat-messages-c1-202">
+        <div id="message-accessories-202"><a class="fileNameLink__l">english_only_file.zip</a></div>
+      </li>
+    </ol>
+  </main>
+</div>
+<div id="log"></div>
+<script>
+  const logEl = document.getElementById("log");
+  const log = (s) => (logEl.textContent += s + "\n");
+  // 가짜 번역: 일본어 → "[KO]원문" 으로 바꿔 돌려준다
+  const fakeKo = (t) => "번역<" + [...t].reverse().join("") + ">";
+  window.netCalls = 0;
+  window.BdApi = class {
+    constructor() {
+      this.Data = { load: () => null, save: () => {} };
+      this.Logger = { error: (...a) => log("ERR " + a.join(" ")), warn: (...a) => log("WARN " + a.join(" ")) };
+    }
+  };
+  BdApi.React = { createElement: () => null };
+  BdApi.Data = { load: () => null };
+  BdApi.UI = { showToast: () => {} };
+  BdApi.Net = {
+    fetch: async (url, opts) => {
+      window.netCalls++;
+      const body = JSON.parse(opts.body);
+      const texts = body[0][0];
+      const isJa = (t) => /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(t);
+      return new Response(JSON.stringify([texts.map((t) => (isJa(t) ? fakeKo(t) : t)), texts.map((t) => (isJa(t) ? "ja" : "en"))]), { status: 200 });
+    },
+  };
+  window.module = { exports: {} };
+</script>
+<script src="../AutoTranslatePlus.plugin.js"></script>
+<script>
+  (async () => {
+    const P = module.exports;
+    const p = new P({ name: "AutoTranslatePlus" });
+    const ch = {
+      g1: null,
+      c1: { id: "c1", guild_id: "g1", name: "雑談-チャット", type: 0, topic: "ゲームの話をする場所です" },
+      c2: { id: "c2", guild_id: "g1", name: "お知らせ", type: 0 },
+      c9: { id: "c9", guild_id: "g9", name: "雑談-チャット", type: 0 },
+    };
+    p.ChannelStore = { getChannel: (id) => ch[id], getMutableGuildChannelsForGuild: (g) => Object.fromEntries(Object.entries(ch).filter(([, c]) => c && c.guild_id === g)) };
+    p.GuildStore = { getGuild: (id) => (id === "g1" ? { id: "g1", name: "日本サーバー" } : null) };
+    p.GuildMemberStore = { getMembers: (g) => (g === "g1" ? [{ userId: "u1", nick: "やまだ" }, { userId: "u2", nick: null }] : []) };
+    p.UserStore = { getUser: (id) => ({ u1: { username: "yamada" }, u2: { username: "Tom" } })[id] };
+    p.SelectedChannelStore = { getChannelId: () => "c1" };
+    p.active = true;
+    p.targetLang = "ko";
+    p.label = "번역됨";
+    p.langNames = { ko: "한국어" };
+    p.openStore();
+    p.settings.skipLangs = ["ja"];
+    p.settings.invert = true;
+    p.settings.targets = [{ id: "g1", type: "guild", guildId: "g1", on: true }];
+    p.rebuildTargets();
+    p.startDom();
+    p.rebuildNames();
+    await new Promise((r) => setTimeout(r, 800));
+    const txt = (sel) => document.querySelector(sel).textContent;
+    const res = {
+      audio: txt(".metadataName__m"),
+      size: txt(".metadataSize__s"),
+      author: txt(".embedAuthorName__n"),
+      title: txt(".embedTitle__t"),
+      desc: txt(".embedDescription__d"),
+      footer: txt(".embedFooterText__f"),
+      body: txt("#message-content-201"),
+      otherServerFile: txt("#chat-messages-c9-301 a"),
+      englishFile: txt("#chat-messages-c1-202 a"),
+      guildHeader: txt("h2"),
+      chanAdded: txt('[data-list-item-id="channels___c1"]'),
+      chanAdded2: txt('[data-list-item-id="channels___c2"]'),
+      chanOtherServer: txt('[data-list-item-id="channels___c9"]'),
+      title1: txt("h1"),
+      topic: txt(".topic__tp"),
+      msgUser: txt(".username__u"),
+      memberJa: txt(".members__m .memberInner__i:nth-child(1)"),
+      memberEn: txt(".members__m .memberInner__i:nth-child(2)"),
+      netCalls: window.netCalls,
+    };
+    // 마우스 올리기 → 원문, 벗어나기 → 번역
+    p.hover(document.querySelector(".embedTitle__t"));
+    res.hoverMsgTitle = txt(".embedTitle__t");
+    res.hoverMsgAudio = txt(".metadataName__m");
+    p.hover(document.querySelector('[data-list-item-id="channels___c1"] div'));
+    res.afterLeaveTitle = txt(".embedTitle__t");
+    res.hoverChan = txt('[data-list-item-id="channels___c1"]');
+    p.hover(document.querySelector(".members__m .name__mn"));
+    res.hoverMember = txt(".members__m .memberInner__i:nth-child(1)");
+    p.hover(document.querySelector("main"));
+    res.afterLeaveChan = txt('[data-list-item-id="channels___c1"]');
+    // React가 글자를 바꾸면(새 파일명) 다시 번역
+    document.querySelector(".metadataName__m").firstChild.nodeValue = "新曲.wav";
+    await new Promise((r) => setTimeout(r, 500));
+    res.reactChanged = txt(".metadataName__m");
+    // 끄면 원문으로 복구
+    p.stopDom();
+    res.afterStop = txt(".embedTitle__t") + " | " + txt('[data-list-item-id="channels___c1"]');
+    window.RESULT = res;
+    log(JSON.stringify(res, null, 2));
+  })().catch((e) => log("ERROR " + e.stack));
+</script>
+</body>
+</html>
