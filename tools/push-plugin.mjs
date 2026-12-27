@@ -126,9 +126,9 @@ if (existsSync(BD_FOLDER)) {
 // ── 6. GitHub(main)에 올리기 ───────────────────────────────────────────────
 if (!LOCAL_ONLY) {
   const git = (args) => spawnSync("git", args, { cwd: ROOT, stdio: "inherit", shell: false });
-  const add = git(["add", "-A"]);
+  const add = git(["add", "-A", "--", ".", ":!phoenix", ":!.gitignore"]);
   if (add.status !== 0) die("git add 실패.");
-  const commit = spawnSync("git", ["commit", "-m", `release v${next}\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`], { cwd: ROOT, encoding: "utf8" });
+  const commit = spawnSync("git", ["commit", "-m", `release v${next}\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`], { cwd: ROOT, encoding: "utf8" });
   if (commit.status !== 0 && !/nothing to commit/i.test((commit.stdout || "") + (commit.stderr || ""))) {
     console.error(commit.stdout, commit.stderr); die("git commit 실패.");
   }

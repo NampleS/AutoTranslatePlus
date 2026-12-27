@@ -2,7 +2,7 @@
  * @name AutoTranslatePlus
  * @author NampleS (based on AutoTranslate by Snues)
  * @description 채팅 자동 번역 개선판. 번역할 서버·채널을 골라 추가(우클릭 메뉴), 번역 엔진 선택(Google·Gemini·Claude·OpenAI 호환), LLM 맥락 의역, 첨부 파일명·임베드·서버/채널 이름까지 번역. 마우스를 올리면 원문.
- * @version 1.2.1
+ * @version 1.2.2
  * @source https://github.com/NampleS/AutoTranslatePlus
  * @website https://github.com/NampleS/AutoTranslatePlus
  */
@@ -172,6 +172,18 @@ function scriptShare(text, lang) {
   let n = 0;
   for (const ch of letters) if (re.test(ch)) n++;
   return n / letters.length;
+}
+
+// 번역기가 원문을 그대로 돌려줬는가 (번역 언어의 글이 아닌데 글자가 똑같을 때)
+// 예: 일본어 문장을 보냈는데 일본어 문장이 그대로 옴. "Minecraft"처럼 짧은 라틴 글자 이름은 정상으로 본다.
+const lettersOnly = (s) => (String(s).normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]/gu) || []).join("");
+function untranslated(orig, text, src, target) {
+  if (lettersOnly(orig) !== lettersOnly(text)) return false;
+  const t = base(target);
+  if (base(src) === t || scriptShare(orig, t) >= 0.3) return false;
+  for (const l of [...UNIQUE, "ru", "ar", "hi"])
+    if (base(l) !== t && scriptShare(orig, l) >= 0.5) return true;
+  return src && src !== "auto" ? orig.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length >= 4 : false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -726,7 +738,7 @@ class TStore {
 
 module.exports = class AutoTranslatePlus {
   constructor(meta) {
-    this.version = "1.2.1";
+    this.version = "1.2.2";
     this.diag = {};
     this.api = new BdApi(meta.name);
     this.cache = new Map(); // 메시지 ID → 번역 (본문 표시용)
@@ -735,6 +747,8 @@ module.exports = class AutoTranslatePlus {
     this.queue = [];
     this.pending = new Set();
     this.skipped = new Map();
+    this.failed = new Map(); // 메시지 ID → { raw, n, until } 잠깐 실패해서 나중에 다시 해 볼 것
+    this.failTimer = null;
     this.controllers = new Set();
     this.subs = new Map();
     this.active = this.paused = this.busy = false;
@@ -905,6 +919,9 @@ module.exports = class AutoTranslatePlus {
     this.backoff = 0;
     this.pending.clear();
     this.skipped.clear();
+    this.failed.clear();
+    clearTimeout(this.failTimer);
+    this.failTimer = null;
     this.label = null;
     this.langNames = {};
     this.resetDom();
@@ -1027,6 +1044,7 @@ module.exports = class AutoTranslatePlus {
         `답장 상자 부품: ${this.diag.replyBox || "-"}${this.diag.replyError ? " / 오류 " + this.diag.replyError : ""}`,
         `답장 상자 그린 횟수: ${this.diag.replyCalls ?? "-"} / 번역 끼운 횟수: ${this.diag.replyWrapped ?? "-"}`,
         `답장 번역 요청: ${this.diag.replyRequests || 0} / 이미 있던 번역 재사용: ${this.diag.replyReused || 0}`,
+        `AI가 원문을 그대로 돌려줘 다시 시킨 횟수: ${this.diag.echo || 0} / 잠깐 실패해 다시 기다리는 메시지: ${this.failed.size}`,
       ];
       fs.writeFileSync(path.join(BdApi.Plugins.folder, "AutoTranslatePlus.diag.txt"), lines.join("\n") + "\n", "utf8");
     } catch {}
@@ -1100,6 +1118,8 @@ module.exports = class AutoTranslatePlus {
     const skipEntry = this.skipped.get(id);
     if (skipEntry && skipEntry.raw === raw) return;
     if (this.pending.has(id)) return;
+    const failed = this.failed.get(id);
+    if (failed && failed.raw === raw && failed.until > Date.now()) return;
 
     const stripped = raw.replace(NOISE_RE, "").trim();
 
@@ -1147,8 +1167,31 @@ module.exports = class AutoTranslatePlus {
     this.request(raw, opts).then((res) => {
       this.pending.delete(id);
       if (!this.active || target !== this.targetLang) return;
+      // 연결이 끊기는 등 잠깐 실패한 것은 "번역 안 함"으로 굳히지 않고 나중에 다시 한다
+      if (res === undefined) return this.retryLater(id, raw);
+      this.failed.delete(id);
       if (keep(res)) this.notify(id);
     });
+  }
+
+  // 1분 뒤부터 두 배씩(최대 30분) 늘려 가며 다시 시도
+  retryLater(id, raw) {
+    const old = this.failed.get(id);
+    const n = old && old.raw === raw ? old.n + 1 : 1;
+    const wait = Math.min(60 * 2 ** (n - 1), 1800) * 1000;
+    cap(this.failed, id, { raw, n, until: Date.now() + wait }, 500);
+    if (this.failTimer) return;
+    this.failTimer = setTimeout(() => {
+      this.failTimer = null;
+      if (!this.active) return;
+      this.refresh();
+      const next = Math.min(...[...this.failed.values()].map((f) => f.until).filter((u) => u > Date.now()));
+      if (Number.isFinite(next) && !this.failTimer)
+        this.failTimer = setTimeout(() => {
+          this.failTimer = null;
+          if (this.active) this.refresh();
+        }, next - Date.now() + 500);
+    }, wait + 500);
   }
 
   accept(id, raw, stripped, channel_id, res) {
@@ -1319,7 +1362,8 @@ module.exports = class AutoTranslatePlus {
     // 디스크에 저장해 둔 좋은 번역(엔진과 상관없이)이 먼저
     if (kind !== "msg" && this.settings.saveTranslations) {
       const e = this.store?.getText(this.textKey(raw, kind));
-      if (e) return { text: e[0], src: e[1], ai: true, model: e[2], saved: true };
+      // 예전에 원문 그대로 저장된 것은 못 본 셈 치고 다시 번역한다
+      if (e && !untranslated(raw, e[0], e[1], this.targetLang)) return { text: e[0], src: e[1], ai: true, model: e[2], saved: true };
     }
     const k = this.key(raw, kind);
     if (this.tcache.has(k)) return this.tcache.get(k);
@@ -1354,7 +1398,7 @@ module.exports = class AutoTranslatePlus {
     if (res !== undefined) {
       // AI 대신 Google이 번역한 것은 AI 칸에 기억하지 않는다 (AI가 돌아오면 다시 AI로)
       const k =
-        res && !res.ai && !job.key.startsWith("g|")
+        res && !res.ai && !job.echo && !job.key.startsWith("g|")
           ? "g" + job.key.slice(job.key.indexOf("|"))
           : job.key;
       cap(this.tcache, k, res, 4000);
@@ -1362,7 +1406,8 @@ module.exports = class AutoTranslatePlus {
       if (job.kind !== "msg" && this.settings.saveTranslations && this.worthSaving(res))
         this.store?.putText(this.textKey(job.raw, job.kind), [res.text, res.src, res.model]);
     }
-    cbs?.forEach((cb) => cb(res ?? null));
+    // undefined = 잠깐 실패(나중에 다시), null = 번역할 것이 없음
+    cbs?.forEach((cb) => cb(res));
   }
 
   scheduleDrain() {
@@ -1380,7 +1425,8 @@ module.exports = class AutoTranslatePlus {
     this.busy = true;
     try {
       while (this.queue.length > 0 && this.active && !this.paused) {
-        const llm = this.useLLM();
+        // AI가 두 번이나 원문을 그대로 돌려준 글은 Google에 맡긴다
+        const llm = (this.queue[0].echo || 0) < 2 && this.useLLM();
         await this.runBatch(this.takeBatch(llm), llm);
       }
     } finally {
@@ -1392,6 +1438,7 @@ module.exports = class AutoTranslatePlus {
     const maxItems = llm ? 30 : 50;
     const maxSize = llm ? 6000 : 4500;
     const group = this.queue[0].channel_id ?? null;
+    const echo = this.queue[0].echo || 0;
     const batch = [];
     const rest = [];
     let size = 0;
@@ -1399,6 +1446,7 @@ module.exports = class AutoTranslatePlus {
       const enc = llm ? job.raw.length : encodeURIComponent(job.raw).length;
       const fits =
         batch.length < maxItems &&
+        (job.echo || 0) === echo &&
         (!batch.length || size + enc <= maxSize) &&
         (!llm || (job.channel_id ?? null) === group);
       if (fits) {
@@ -1485,6 +1533,15 @@ module.exports = class AutoTranslatePlus {
       const src = r.src || "auto";
       if (base(src) === base(target) && text.trim() === job.prep.trim())
         return this.finish(job, null);
+      if (ai && untranslated(job.prep, text, src, target)) {
+        if (this.blocked(src)) return this.finish(job, null);
+        job.echo = (job.echo || 0) + 1;
+        job.echoModel = result.freeId;
+        this.diag.echo = (this.diag.echo || 0) + 1;
+        if (job.echo >= 2 && !this.settings.fallback) return this.finish(job, null);
+        this.queue.push(job);
+        return this.scheduleDrain();
+      }
       this.finish(job, { text, src, ai, ...meta });
     });
   }
@@ -1677,6 +1734,7 @@ module.exports = class AutoTranslatePlus {
       "- Keep usernames, proper nouns, game and product names as they are unless they have a well-known form in the target language.",
       '- type "name" is a server or channel name: translate it short and natural. type "file" is a file name without its extension: translate the words only. type "embed" is other text shown on screen: link-preview, attachment, channel topic, bot text, profile bio, custom status, role name, event or forum post title; keep short labels short and keep line breaks. type "user" is a person\'s display name: write it the way it would be read in the target language (e.g. a Japanese name in Korean letters), translate only nickname words that clearly mean something, and keep Latin-letter handles unchanged.',
       `- If an item is already in ${lang}, or has nothing to translate, return it unchanged and set src to "${code}".`,
+      `- Otherwise t must be written in ${lang}. Never copy an item's original sentence into t. An item with "redo": true was wrongly returned untranslated before: translate it this time.`,
       '- src is the ISO 639-1 code of the item\'s original language (use "zh-CN" or "zh-TW" for Chinese).',
       "- The conversation context is only for understanding. Never translate it and never mention it.",
       "- Never add notes, explanations or romanization.",
@@ -1718,6 +1776,7 @@ module.exports = class AutoTranslatePlus {
     const items = batch.map((job, i) => {
       const o = { i, type: job.kind, text: masks[i].masked };
       if (job.author) o.from = job.author;
+      if (job.echo) o.redo = true;
       return o;
     });
     return (
@@ -1759,7 +1818,7 @@ module.exports = class AutoTranslatePlus {
     const s = this.settings;
     const system = this.systemPrompt();
     const user = this.userPrompt(batch, masks);
-    if (s.engine === "free") return this.translateFree(system, user, batch.length);
+    if (s.engine === "free") return this.translateFree(system, user, batch.length, batch[0].echoModel);
     const fn = {
       gemini: this.callGemini,
       claude: this.callClaude,
@@ -1810,8 +1869,9 @@ module.exports = class AutoTranslatePlus {
     return this.callOpenAI(system, user, { key, model: m.model, baseUrl: FREE_BASE[m.provider] });
   }
 
-  async translateFree(system, user, n) {
-    const list = this.freeModels();
+  async translateFree(system, user, n, avoid) {
+    // 방금 원문을 그대로 돌려준 모델은 맨 뒤로 미루고 다른 모델부터 쓴다
+    const list = this.freeModels().sort((a, b) => (a.id === avoid) - (b.id === avoid));
     let soonest = Infinity;
     for (const m of list) {
       const now = Date.now();
@@ -1833,6 +1893,7 @@ module.exports = class AutoTranslatePlus {
         this.freeLast = m.id;
         r.model = m.label;
         r.modelId = m.model;
+        r.freeId = m.id;
         r.save = this.freeSaves(m);
         return r;
       }
