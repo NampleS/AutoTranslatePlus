@@ -2,7 +2,7 @@
  * @name AutoTranslatePlus
  * @author NampleS (based on AutoTranslate by Snues)
  * @description 채팅 자동 번역 개선판. 번역할 서버·채널을 골라 추가(우클릭 메뉴), 번역 엔진 선택(Google·Gemini·Claude·OpenAI 호환), LLM 맥락 의역, 첨부 파일명·임베드·서버/채널 이름까지 번역. 마우스를 올리면 원문.
- * @version 1.2.2
+ * @version 1.2.3
  * @source https://github.com/NampleS/AutoTranslatePlus
  * @website https://github.com/NampleS/AutoTranslatePlus
  */
@@ -174,15 +174,15 @@ function scriptShare(text, lang) {
   return n / letters.length;
 }
 
-// 번역기가 원문을 그대로 돌려줬는가 (번역 언어의 글이 아닌데 글자가 똑같을 때)
-// 예: 일본어 문장을 보냈는데 일본어 문장이 그대로 옴. "Minecraft"처럼 짧은 라틴 글자 이름은 정상으로 본다.
+// 번역이 안 된 채로 돌아왔는가: 원문 그대로이거나, 원래 언어로 말만 바꿔 쓴 것(실제로 있었음)
+// 예: 일본어 문장을 보냈는데 일본어 문장이 옴. "Minecraft"처럼 짧은 라틴 글자 이름은 정상으로 본다.
 const lettersOnly = (s) => (String(s).normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]/gu) || []).join("");
 function untranslated(orig, text, src, target) {
-  if (lettersOnly(orig) !== lettersOnly(text)) return false;
   const t = base(target);
-  if (base(src) === t || scriptShare(orig, t) >= 0.3) return false;
+  if (base(src) === t || scriptShare(orig, t) >= 0.3 || scriptShare(text, t) >= 0.3) return false;
   for (const l of [...UNIQUE, "ru", "ar", "hi"])
-    if (base(l) !== t && scriptShare(orig, l) >= 0.5) return true;
+    if (base(l) !== t && scriptShare(orig, l) >= 0.5 && scriptShare(text, l) >= 0.5) return true;
+  if (lettersOnly(orig) !== lettersOnly(text)) return false;
   return src && src !== "auto" ? orig.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length >= 4 : false;
 }
 
@@ -738,7 +738,7 @@ class TStore {
 
 module.exports = class AutoTranslatePlus {
   constructor(meta) {
-    this.version = "1.2.2";
+    this.version = "1.2.3";
     this.diag = {};
     this.api = new BdApi(meta.name);
     this.cache = new Map(); // 메시지 ID → 번역 (본문 표시용)
@@ -1044,7 +1044,7 @@ module.exports = class AutoTranslatePlus {
         `답장 상자 부품: ${this.diag.replyBox || "-"}${this.diag.replyError ? " / 오류 " + this.diag.replyError : ""}`,
         `답장 상자 그린 횟수: ${this.diag.replyCalls ?? "-"} / 번역 끼운 횟수: ${this.diag.replyWrapped ?? "-"}`,
         `답장 번역 요청: ${this.diag.replyRequests || 0} / 이미 있던 번역 재사용: ${this.diag.replyReused || 0}`,
-        `AI가 원문을 그대로 돌려줘 다시 시킨 횟수: ${this.diag.echo || 0} / 잠깐 실패해 다시 기다리는 메시지: ${this.failed.size}`,
+        `AI가 번역하지 않고 돌려줘 다시 한 횟수: ${this.diag.echo || 0} / 잠깐 실패해 다시 기다리는 메시지: ${this.failed.size}`,
       ];
       fs.writeFileSync(path.join(BdApi.Plugins.folder, "AutoTranslatePlus.diag.txt"), lines.join("\n") + "\n", "utf8");
     } catch {}
@@ -1425,8 +1425,8 @@ module.exports = class AutoTranslatePlus {
     this.busy = true;
     try {
       while (this.queue.length > 0 && this.active && !this.paused) {
-        // AI가 두 번이나 원문을 그대로 돌려준 글은 Google에 맡긴다
-        const llm = (this.queue[0].echo || 0) < 2 && this.useLLM();
+        // AI가 번역하지 않고 돌려준 글은 바로 Google에 맡긴다 (다른 AI를 차례로 기다리면 1분까지 걸림)
+        const llm = !(this.queue[0].echo && this.settings.fallback) && this.useLLM();
         await this.runBatch(this.takeBatch(llm), llm);
       }
     } finally {
@@ -1538,7 +1538,7 @@ module.exports = class AutoTranslatePlus {
         job.echo = (job.echo || 0) + 1;
         job.echoModel = result.freeId;
         this.diag.echo = (this.diag.echo || 0) + 1;
-        if (job.echo >= 2 && !this.settings.fallback) return this.finish(job, null);
+        if (job.echo >= 2) return this.finish(job, null);
         this.queue.push(job);
         return this.scheduleDrain();
       }
@@ -1786,7 +1786,8 @@ module.exports = class AutoTranslatePlus {
           "\n\n"
         : "") +
       "Items to translate:\n" +
-      JSON.stringify(items)
+      JSON.stringify(items) +
+      `\n\nWrite every "t" in ${this.targetName()}, not in the item's own language.`
     );
   }
 
@@ -2179,6 +2180,7 @@ module.exports = class AutoTranslatePlus {
     if (!raw || !this.store || !this.active || !this.settings.saveTranslations) return null;
     const e = this.store.getMsg(msg.channel_id, msg.id);
     if (!e || e[0] !== raw || e[4] !== this.targetLang) return null;
+    if (untranslated(raw, e[1], e[2], this.targetLang)) return null;
     if (!this.allowed(this.ChannelStore?.getChannel(msg.channel_id))) return null;
     const stripped = raw.replace(NOISE_RE, "").trim();
     const res = { text: e[1], src: e[2], ai: true, model: e[3], saved: true };
